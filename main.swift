@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import IOKit.ps
+import IOKit.pwr_mgt
 import ServiceManagement
 
 // SleepBar — a menu-bar tool for temporarily scheduling "screen off time".
@@ -1330,16 +1331,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // GPU's wake anchor). Output volume also drops to 1%. Keep the system awake
     // (caffeinate -dis). The watcher restores brightness + keyboard + volume and
     // re-lights the externals when the user returns.
+    //
+    // Exception: with an HDMI external attached, use real display sleep instead. The DDC
+    // power-off leaves the Mac transmitting, and an HDMI panel can come back from it on its
+    // own and show the signal it can no longer decode as snow. Display sleep stops the
+    // signal itself, on every display. The system is still kept awake, but without
+    // caffeinate's -d, which would fight the display sleep.
     // Called by the .screenOff end action and by the auto-early-screen-off trigger.
     private func activateScreenOff() {
         killTask()
         stopScreenOffWatch()
-        dimBuiltInToZero()
-        externalDisplayOff()
+        let sleepDisplays = hasHDMIExternal()
+        if !sleepDisplays {
+            dimBuiltInToZero()
+            externalDisplayOff()
+        }
         dimKeyboardToZero()
         dimVolumeToOne()
-        let keep = makeCaffeinate(args: ["-dis"]) { _ in }
+        let keep = makeCaffeinate(args: [sleepDisplays ? "-is" : "-dis"]) { _ in }
         if launch(keep) { task = keep }
+        if sleepDisplays { runPmset("displaysleepnow") }
         startScreenOffWatch()
     }
 
@@ -1472,7 +1483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self, self.screenOffActive, self.screenOffMonitor == nil else { return }
             self.screenOffMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
-            ) { [weak self] _ in self?.wakeFromScreenOff() }
+            ) { [weak self] _ in self?.userReturned() }
             self.startScreenOffIdleWatch()
         }
     }
@@ -1495,7 +1506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let idle = self.systemIdleSeconds()
             let dropped = idle < self.lastScreenOffIdle - 0.1
             self.lastScreenOffIdle = idle
-            if dropped { self.wakeFromScreenOff() }
+            if dropped { self.userReturned() }
         }
         tm.tolerance = 0.3
         RunLoop.main.add(tm, forMode: .common)
@@ -1509,7 +1520,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenOffIdleTimer = nil
     }
 
-    // User returned: restore built-in brightness + keyboard backlight, re-light the external
+    // Input seen while the screen is off. After a real display sleep (the HDMI path) macOS
+    // may not light the displays for mouse movement, only for a key press, so declare the
+    // user active to turn them on. Kept out of wakeFromScreenOff(), which also runs right
+    // before a deliberate display sleep and on quit, where lighting the screen is wrong.
+    private func userReturned() {
+        var id = IOPMAssertionID(0)
+        IOPMAssertionDeclareUserActivity("SleepBar: user returned" as CFString, kIOPMUserActiveLocal, &id)
+        wakeFromScreenOff()
+    }
+
+    // Restore built-in brightness + keyboard backlight, re-light the external
     // displays, and drop the keep-awake caffeinate we started.
     private func wakeFromScreenOff() {
         stopScreenOffWatch()
@@ -1738,6 +1759,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func externalDisplays() -> [CGDirectDisplayID] {
         activeDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
+    }
+
+    // True if any external display is driven over HDMI (built-in port or an adapter). The
+    // framebuffer publishes its link as Transport = { Upstream = DP; Downstream = HDMI; }.
+    // The class is AppleCLCD2 on early Apple Silicon and IOMobileFramebufferShim on newer.
+    private func hasHDMIExternal() -> Bool {
+        guard !externalDisplays().isEmpty else { return false }
+        for cls in ["IOMobileFramebufferShim", "AppleCLCD2"] {
+            var iter = io_iterator_t()
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(cls), &iter) == KERN_SUCCESS
+            else { continue }
+            defer { IOObjectRelease(iter) }
+            var svc = IOIteratorNext(iter)
+            while svc != 0 {
+                let prop = { (key: String) in
+                    IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+                }
+                let isHDMI = (prop("external") as? Bool) == true
+                    && (prop("Transport") as? [String: Any])?["Downstream"] as? String == "HDMI"
+                IOObjectRelease(svc)
+                if isHDMI { return true }
+                svc = IOIteratorNext(iter)
+            }
+        }
+        return false
     }
 
     // One IOAVService per *external* panel. IOAVServiceCreate() only ever hands back the
