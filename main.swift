@@ -792,8 +792,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sigtermSource: DispatchSourceSignal?         // ditto
 
     // —— Screen off via brightness (the "息屏" / Screen Off end action) ——
-    // Instead of sleeping the display (which stalls GPU rendering), drop the built-in
-    // display brightness to 0 and keep things awake; the watcher restores it on return.
+    // With no external display attached, drop the built-in display brightness to 0 and keep
+    // things awake; the watcher restores it on return. (With one, the displays sleep.)
     private var savedBrightness: [CGDirectDisplayID: Float] = [:]
     private var screenOffMonitor: Any?            // global mouse monitor: restore on user return
     private var screenOffIdleTimer: Timer?        // keyboard fallback: watch HID idle for a drop
@@ -1325,27 +1325,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // "Screen off" (no lock): built-in brightness → 0, every external display → DDC
-    // power-off, and keyboard backlight → 0 — all a true black that, unlike display
-    // sleep, keeps the GPU rendering (the built-in stays on at brightness 0 as the
-    // GPU's wake anchor). Output volume also drops to 1%. Keep the system awake
-    // (caffeinate -dis). The watcher restores brightness + keyboard + volume and
-    // re-lights the externals when the user returns.
+    // "Screen off" (no lock), with the system kept awake.
     //
-    // Exception: with an HDMI external attached, use real display sleep instead. The DDC
-    // power-off leaves the Mac transmitting, and an HDMI panel can come back from it on its
-    // own and show the signal it can no longer decode as snow. Display sleep stops the
-    // signal itself, on every display. The system is still kept awake, but without
-    // caffeinate's -d, which would fight the display sleep.
+    // With an external display attached: real display sleep, which stops the signal to every
+    // display and lets macOS bring them back. Do not go back to a DDC/CI power-off (VCP D6)
+    // here: the Mac goes on transmitting to a panel that is off, and a monitor was seen going
+    // black and then showing snow. Not every monitor supports the value either: that one
+    // lists only D6(01 05), and it was being sent 04. caffeinate must not get -d on this path, as
+    // that would fight the display sleep.
+    //
+    // Built-in display only: brightness → 0, which leaves the display itself running.
+    //
+    // Both also turn off the keyboard backlight and mute the audio; the watcher restores
+    // everything when the user returns.
     // Called by the .screenOff end action and by the auto-early-screen-off trigger.
     private func activateScreenOff() {
         killTask()
         stopScreenOffWatch()
-        let sleepDisplays = hasHDMIExternal()
-        if !sleepDisplays {
-            dimBuiltInToZero()
-            externalDisplayOff()
-        }
+        let sleepDisplays = activeDisplays().contains { CGDisplayIsBuiltin($0) == 0 }
+        if !sleepDisplays { dimBuiltInToZero() }
         dimKeyboardToZero()
         dimVolumeToOne()
         let keep = makeCaffeinate(args: [sleepDisplays ? "-is" : "-dis"]) { _ in }
@@ -1371,9 +1369,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Screen off via brightness (keep rendering alive instead of sleeping the display)
 
     // Private DisplayServices: control the real panel backlight on Apple Silicon. The
-    // built-in display dims to (near) black; external displays are best-effort — many
-    // ignore software brightness and only respond to DDC. Resolved once, like the
-    // login.framework lookup in lockScreen().
+    // built-in display dims to (near) black. Resolved once, like the login.framework
+    // lookup in lockScreen().
     private typealias DSGetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias DSSetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
     private static let dsHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
@@ -1389,8 +1386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Save the built-in display's current brightness, then set it to 0. Only the built-in
-    // panel is touched — external displays (which can't be reliably restored over DDC) are
-    // left alone. Re-entry keeps the first-saved value so a second call can't record 0.
+    // panel is touched. Re-entry keeps the first-saved value so a second call can't record 0.
     private func dimBuiltInToZero() {
         guard let get = Self.dsGet, let set = Self.dsSet else { return }
         for id in activeDisplays() where CGDisplayIsBuiltin(id) != 0 {
@@ -1520,7 +1516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenOffIdleTimer = nil
     }
 
-    // Input seen while the screen is off. After a real display sleep (the HDMI path) macOS
+    // Input seen while the screen is off. After a real display sleep macOS
     // may not light the displays for mouse movement, only for a key press, so declare the
     // user active to turn them on. Kept out of wakeFromScreenOff(), which also runs right
     // before a deliberate display sleep and on quit, where lighting the screen is wrong.
@@ -1530,14 +1526,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wakeFromScreenOff()
     }
 
-    // Restore built-in brightness + keyboard backlight, re-light the external
-    // displays, and drop the keep-awake caffeinate we started.
+    // Restore built-in brightness + keyboard backlight + volume, and drop the
+    // keep-awake caffeinate we started.
     private func wakeFromScreenOff() {
         stopScreenOffWatch()
         restoreBrightness()
         restoreKeyboardBrightness()
         restoreVolume()
-        externalDisplayWake()
         killTask()
         rearmAutoOff()   // idle just reset; schedule the next early-screen-off check
     }
@@ -1737,132 +1732,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if idle >= threshold { self.activateScreenOff() }
             else { self.scheduleAutoOffCheck(after: threshold - idle) }
         }
-    }
-
-    // MARK: - External display off / wake (DDC power-off + DisplayPort link-retrain)
-
-    // External monitors don't expose software brightness reliably, so "brightness 0" just
-    // leaves them dimly lit. Instead we turn the panel truly black with a DDC/CI power-off
-    // (VCP 0xD6 = 0x04), via IOAVService — the same path m1ddc uses. It CANNOT be turned
-    // back on over DDC (the channel is dead while the panel is off), so we wake it by forcing
-    // a DisplayPort link retrain (briefly switch resolution and back). Every attached
-    // external display is targeted, one IOAVService each.
-    private typealias AVCreateFn    = @convention(c) (CFAllocator?) -> Unmanaged<CFTypeRef>?
-    private typealias AVCreateSvcFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
-    private typealias AVWriteFn  = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> Int32
-    private static let avHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW)
-    private static let avCreate: AVCreateFn? = avHandle.flatMap { dlsym($0, "IOAVServiceCreate") }.map { unsafeBitCast($0, to: AVCreateFn.self) }
-    private static let avCreateSvc: AVCreateSvcFn? = avHandle.flatMap { dlsym($0, "IOAVServiceCreateWithService") }.map { unsafeBitCast($0, to: AVCreateSvcFn.self) }
-    private static let avWrite:  AVWriteFn?  = avHandle.flatMap { dlsym($0, "IOAVServiceWriteI2C") }.map { unsafeBitCast($0, to: AVWriteFn.self) }
-
-    private var externalIsOff = false   // only attempt a wake for a display we turned off
-
-    private func externalDisplays() -> [CGDirectDisplayID] {
-        activeDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
-    }
-
-    // True if any external display is driven over HDMI (built-in port or an adapter). The
-    // framebuffer publishes its link as Transport = { Upstream = DP; Downstream = HDMI; }.
-    // The class is AppleCLCD2 on early Apple Silicon and IOMobileFramebufferShim on newer.
-    private func hasHDMIExternal() -> Bool {
-        guard !externalDisplays().isEmpty else { return false }
-        for cls in ["IOMobileFramebufferShim", "AppleCLCD2"] {
-            var iter = io_iterator_t()
-            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(cls), &iter) == KERN_SUCCESS
-            else { continue }
-            defer { IOObjectRelease(iter) }
-            var svc = IOIteratorNext(iter)
-            while svc != 0 {
-                let prop = { (key: String) in
-                    IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-                }
-                let isHDMI = (prop("external") as? Bool) == true
-                    && (prop("Transport") as? [String: Any])?["Downstream"] as? String == "HDMI"
-                IOObjectRelease(svc)
-                if isHDMI { return true }
-                svc = IOIteratorNext(iter)
-            }
-        }
-        return false
-    }
-
-    // One IOAVService per *external* panel. IOAVServiceCreate() only ever hands back the
-    // default one, so on a two- or three-monitor desk every other display stayed lit; walk
-    // the IORegistry for the DCPAVServiceProxy nodes whose Location is "External" instead
-    // (the same enumeration m1ddc's `-d N` uses) so each panel gets its own DDC write.
-    private func externalAVServices() -> [CFTypeRef] {
-        guard let createSvc = Self.avCreateSvc else { return [] }
-        var iter = io_iterator_t()
-        guard IORegistryEntryCreateIterator(IORegistryGetRootEntry(kIOMainPortDefault), "IOService",
-                                            IOOptionBits(kIORegistryIterateRecursively), &iter) == KERN_SUCCESS
-        else { return [] }
-        defer { IOObjectRelease(iter) }
-        var out: [CFTypeRef] = []
-        var svc = IOIteratorNext(iter)
-        while svc != 0 {
-            var name = [CChar](repeating: 0, count: 128)
-            if IORegistryEntryGetName(svc, &name) == KERN_SUCCESS, String(cString: name) == "DCPAVServiceProxy",
-               let loc = IORegistryEntrySearchCFProperty(svc, "IOService", "Location" as CFString,
-                                                         kCFAllocatorDefault,
-                                                         IOOptionBits(kIORegistryIterateRecursively)) as? String,
-               loc == "External",
-               let av = createSvc(kCFAllocatorDefault, svc) {
-                out.append(av.takeRetainedValue())
-            }
-            IOObjectRelease(svc)
-            svc = IOIteratorNext(iter)
-        }
-        return out
-    }
-
-    // Turn every external display truly black via DDC power mode (VCP 0xD6 = 0x04 = DPMS off).
-    private func externalDisplayOff() {
-        guard let write = Self.avWrite, !externalDisplays().isEmpty else { return }
-        var targets = externalAVServices()
-        if targets.isEmpty, let create = Self.avCreate, let avU = create(kCFAllocatorDefault) {
-            targets = [avU.takeRetainedValue()]                          // fallback: default external only
-        }
-        guard !targets.isEmpty else { return }
-        let inputAddr: UInt8 = 0x51
-        for av in targets {
-            // Fresh buffer per display: the payload goes out through a mutable pointer, so
-            // one panel's write can never hand the next one a scribbled-on packet.
-            var data: [UInt8] = [0x84, 0x03, 0xD6, 0x00, 0x04, 0]       // DDC "Set VCP" D6 = 0x04
-            data[5] = 0x6E ^ inputAddr ^ data[0] ^ data[1] ^ data[2] ^ data[3] ^ data[4]
-            for _ in 0..<2 {                                             // write twice, like m1ddc
-                usleep(10_000)
-                _ = data.withUnsafeMutableBytes { write(av, 0x37, UInt32(inputAddr), $0.baseAddress!, 6) }
-            }
-        }
-        externalIsOff = true
-    }
-
-    // Wake the external display by forcing a DisplayPort link retrain: switch to another
-    // resolution and back. Non-blocking — the switch-back is scheduled, not slept on.
-    private func externalDisplayWake() {
-        guard externalIsOff else { return }
-        externalIsOff = false
-        for id in externalDisplays() {
-            guard let current = CGDisplayCopyDisplayMode(id),
-                  let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] else { continue }
-            // Prefer a same-resolution / different-refresh mode: it retrains the DisplayPort
-            // link (waking the panel) without changing resolution, so it's fast and doesn't
-            // reshuffle windows. Fall back to any different mode. Switching straight back with
-            // no delay lets the panel sync just once, directly to the original mode.
-            let alt = modes.first { $0.width == current.width && $0.height == current.height
-                                    && $0.refreshRate != current.refreshRate && $0.refreshRate > 0 }
-                   ?? modes.first { $0.width != current.width || $0.height != current.height }
-            guard let alt = alt else { continue }
-            applyDisplayMode(alt, to: id)
-            applyDisplayMode(current, to: id)
-        }
-    }
-
-    private func applyDisplayMode(_ mode: CGDisplayMode, to id: CGDirectDisplayID) {
-        var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-        CGConfigureDisplayWithDisplayMode(cfg, id, mode, nil)
-        CGCompleteDisplayConfiguration(cfg, .forSession)
     }
 
     // MARK: - Countdown / icon
